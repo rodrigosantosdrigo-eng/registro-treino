@@ -329,7 +329,7 @@
   <div id="exerciseList"></div>
 
   <div class="save-bar">
-    <button class="save-btn" id="saveBtn" onclick="saveSession()">Salvar sessão de hoje</button>
+    <button class="save-btn" id="saveBtn" onclick="saveSession()">Concluir sessão</button>
     <p class="save-msg" id="saveMsg"></p>
   </div>
 
@@ -379,12 +379,30 @@ const PLANS = {
 };
 
 let currentTab = "A";
-let state = {};
+let state = [];       // exercícios da sessão em andamento
+let session = null;   // {id, date, updated, manualDate}
 let history = [];
+let historyReady = false; // só grava o histórico se ele foi lido sem erro
+
+const STALE_MS = 3 * 60 * 60 * 1000; // sessão parada há mais de 3h e de outro dia é encerrada
+
+function pad2(n){ return String(n).padStart(2,'0'); }
+
+// Data local do aparelho (antes usava UTC, que vira o dia às 21h no Brasil)
+function localDayStr(d){
+  return d.getFullYear() + '-' + pad2(d.getMonth()+1) + '-' + pad2(d.getDate());
+}
 
 function todayStr(){
-  const d = new Date();
-  return d.toISOString().slice(0,10);
+  return localDayStr(new Date());
+}
+
+function newId(){
+  return 's-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2,8);
+}
+
+function newSession(){
+  return { id: newId(), date: todayStr(), updated: Date.now(), manualDate: false };
 }
 
 function draftKey(planKey){
@@ -401,26 +419,50 @@ function freshState(planKey){
   }));
 }
 
-function resetState(planKey){
-  const plan = PLANS[planKey];
-  let loaded = null;
-  try{
-    const raw = localStorage.getItem(draftKey(planKey));
-    if(raw){
-      const parsed = JSON.parse(raw);
-      if(Array.isArray(parsed) && parsed.length === plan.exercises.length){
-        loaded = parsed;
-      }
-    }
-  }catch(e){
-    loaded = null;
-  }
-  state = loaded || freshState(planKey);
+function hasContent(exercises){
+  return exercises.some(ex =>
+    ex.done ||
+    (ex.comment && ex.comment.trim() !== "") ||
+    ex.sets.some(s => s.reps !== "" || s.kg !== "")
+  );
 }
 
-function saveDraft(){
+// Lê o rascunho de um treino. Aceita o formato antigo (só a lista de exercícios).
+function readDraft(planKey){
+  const plan = PLANS[planKey];
   try{
-    localStorage.setItem(draftKey(currentTab), JSON.stringify(state));
+    const raw = localStorage.getItem(draftKey(planKey));
+    if(!raw) return null;
+    const parsed = JSON.parse(raw);
+    if(Array.isArray(parsed)){
+      if(parsed.length !== plan.exercises.length) return null;
+      return { session: newSession(), exercises: parsed, legacy: true };
+    }
+    if(parsed && parsed.id && Array.isArray(parsed.exercises) && parsed.exercises.length === plan.exercises.length){
+      return {
+        session: {
+          id: parsed.id,
+          date: parsed.date || todayStr(),
+          updated: parsed.updated || Date.now(),
+          manualDate: !!parsed.manualDate
+        },
+        exercises: parsed.exercises
+      };
+    }
+  }catch(e){}
+  return null;
+}
+
+function writeDraft(planKey, sess, exercises){
+  try{
+    localStorage.setItem(draftKey(planKey), JSON.stringify({
+      v: 2,
+      id: sess.id,
+      date: sess.date,
+      updated: sess.updated,
+      manualDate: !!sess.manualDate,
+      exercises
+    }));
   }catch(e){
     console.error('Falha ao salvar rascunho', e);
   }
@@ -430,6 +472,105 @@ function clearDraft(planKey){
   try{
     localStorage.removeItem(draftKey(planKey));
   }catch(e){}
+}
+
+function buildEntry(planKey, sess, exercises, inProgress){
+  const entry = {
+    id: sess.id,
+    date: sess.date || todayStr(),
+    workout: planKey,
+    doneCount: exercises.filter(s => s.done).length,
+    total: exercises.length,
+    exercises: PLANS[planKey].exercises.map((ex, i) => ({
+      name: ex.name,
+      done: exercises[i].done,
+      sets: exercises[i].sets.filter(s => s.reps !== "" || s.kg !== ""),
+      comment: exercises[i].comment
+    }))
+  };
+  if(inProgress) entry.inProgress = true;
+  return entry;
+}
+
+// Grava a sessão no histórico pelo id: atualiza a mesma linha, nunca cria outra
+// e nunca mexe em sessões de outros dias.
+function upsertHistory(entry){
+  const idx = history.findIndex(h => h && h.id === entry.id);
+  if(idx >= 0){
+    history[idx] = entry;
+  } else {
+    history.unshift(entry);
+  }
+  return saveHistory();
+}
+
+// Tira do histórico só a sessão em andamento desta tela, quando ela ficou vazia.
+function removeInProgress(id){
+  const idx = history.findIndex(h => h && h.id === id && h.inProgress);
+  if(idx >= 0){
+    history.splice(idx, 1);
+    return saveHistory();
+  }
+  return true;
+}
+
+function showSaveMsg(text, clearAfterMs){
+  const msg = document.getElementById('saveMsg');
+  msg.textContent = text;
+  if(clearAfterMs){
+    setTimeout(() => { if(msg.textContent === text) msg.textContent = ""; }, clearAfterMs);
+  }
+}
+
+function resetState(planKey){
+  const draft = readDraft(planKey);
+  if(draft){
+    state = draft.exercises;
+    session = draft.session;
+    if(draft.legacy) writeDraft(planKey, session, state);
+  } else {
+    state = freshState(planKey);
+    session = newSession();
+  }
+  document.getElementById('sessionDate').value = session.date;
+}
+
+// Chamado a cada registro: guarda o rascunho e salva a sessão no histórico.
+function saveDraft(){
+  session.updated = Date.now();
+  writeDraft(currentTab, session, state);
+  if(!historyReady) return;
+  const ok = hasContent(state)
+    ? upsertHistory(buildEntry(currentTab, session, state, true))
+    : removeInProgress(session.id);
+  renderHistory();
+  updateStats();
+  if(ok && hasContent(state)){
+    const d = new Date();
+    showSaveMsg("Salvo automaticamente às " + pad2(d.getHours()) + ":" + pad2(d.getMinutes()));
+  } else if(!ok){
+    showSaveMsg("Não consegui salvar agora. Tente de novo.");
+  }
+}
+
+// Sessão parada desde outro dia: já está no histórico, então é encerrada
+// e a tela volta limpa com a data de hoje.
+function closeStaleDrafts(){
+  if(!historyReady) return false;
+  let changed = false;
+  Object.keys(PLANS).forEach(planKey => {
+    const draft = readDraft(planKey);
+    if(!draft || draft.legacy) return;
+    const s = draft.session;
+    const stale = localDayStr(new Date(s.updated)) !== todayStr() && (Date.now() - s.updated) > STALE_MS;
+    if(!stale) return;
+    if(hasContent(draft.exercises)){
+      if(!upsertHistory(buildEntry(planKey, s, draft.exercises, false))) return;
+    }
+    clearDraft(planKey);
+    changed = true;
+  });
+  return changed;
 }
 
 function switchTab(key){
@@ -557,24 +698,34 @@ function formatDateShort(iso){
   return d + '/' + m;
 }
 
-async function loadHistory(){
+function loadHistory(){
   try{
     const raw = localStorage.getItem('training-history');
     if(raw){
-      history = JSON.parse(raw);
+      const parsed = JSON.parse(raw);
+      if(!Array.isArray(parsed)) throw new Error('histórico em formato inesperado');
+      history = parsed;
+    } else {
+      history = [];
     }
+    historyReady = true;
   }catch(e){
+    console.error('Falha ao ler o histórico', e);
     history = [];
+    historyReady = false;
   }
   renderHistory();
   updateStats();
 }
 
-async function saveHistory(){
+function saveHistory(){
+  if(!historyReady) return false;
   try{
     localStorage.setItem('training-history', JSON.stringify(history));
+    return true;
   }catch(e){
     console.error('Falha ao salvar', e);
+    return false;
   }
 }
 
@@ -589,7 +740,7 @@ function renderHistory(){
     const row = document.createElement('div');
     row.className = 'hist-item';
     row.innerHTML = `
-      <span><span class="hist-tag ${h.workout.toLowerCase()}">${h.workout}</span><span class="hist-date">${formatDateFull(h.date)} · ${h.doneCount}/${h.total} feitos</span></span>
+      <span><span class="hist-tag ${h.workout.toLowerCase()}">${h.workout}</span><span class="hist-date">${formatDateFull(h.date)} · ${h.doneCount}/${h.total} feitos${h.inProgress ? ' · em andamento' : ''}</span></span>
       <button class="hist-del" onclick="deleteHistory(${idx})">remover</button>
     `;
     el.appendChild(row);
@@ -601,9 +752,9 @@ function formatDateFull(iso){
   return d + '/' + m + '/' + y;
 }
 
-async function deleteHistory(idx){
+function deleteHistory(idx){
   history.splice(idx,1);
-  await saveHistory();
+  saveHistory();
   renderHistory();
   updateStats();
 }
@@ -630,43 +781,66 @@ async function exportHistory(){
   }
 }
 
-async function saveSession(){
-  const date = document.getElementById('sessionDate').value || todayStr();
-  const doneCount = state.filter(s => s.done).length;
-  const entry = {
-    date,
-    workout: currentTab,
-    doneCount,
-    total: state.length,
-    exercises: PLANS[currentTab].exercises.map((ex, i) => ({
-      name: ex.name,
-      done: state[i].done,
-      sets: state[i].sets.filter(s => s.reps !== "" || s.kg !== ""),
-      comment: state[i].comment
-    }))
-  };
-  history.unshift(entry);
-  await saveHistory();
+// Botão "Concluir sessão": a sessão já está salva; aqui ela é marcada como concluída
+// (mesma linha do histórico, sem duplicar) e a tela volta limpa.
+function saveSession(){
+  if(!historyReady){
+    showSaveMsg("Não consegui ler o histórico salvo, então não gravei nada por cima.");
+    return;
+  }
+  session.date = document.getElementById('sessionDate').value || session.date || todayStr();
+  const date = session.date;
+  if(!upsertHistory(buildEntry(currentTab, session, state, false))){
+    showSaveMsg("Não consegui salvar agora. Tente de novo.");
+    return;
+  }
 
   clearDraft(currentTab);
   state = freshState(currentTab);
+  session = newSession();
+  document.getElementById('sessionDate').value = session.date;
   renderExercises();
   renderHistory();
   updateStats();
-  const msg = document.getElementById('saveMsg');
-  msg.textContent = "Sessão salva — " + formatDateFull(date);
-  setTimeout(() => { msg.textContent = ""; }, 3000);
+  showSaveMsg("Sessão concluída — " + formatDateFull(date), 3000);
 }
 
-const savedDate = localStorage.getItem('training-session-date');
-document.getElementById('sessionDate').value = savedDate || todayStr();
 document.getElementById('sessionDate').addEventListener('change', function(){
-  try{ localStorage.setItem('training-session-date', this.value); }catch(e){}
+  session.date = this.value || todayStr();
+  session.manualDate = !!this.value;
+  if(!this.value) this.value = session.date;
+  saveDraft();
 });
 
+// Ao voltar para o app (ele pode ficar aberto em segundo plano de um dia para o outro)
+function refreshForToday(){
+  const changed = closeStaleDrafts();
+  if(changed){
+    resetState(currentTab);
+    renderExercises();
+    renderHistory();
+    updateStats();
+    return;
+  }
+  if(!hasContent(state) && !session.manualDate && session.date !== todayStr()){
+    session.date = todayStr();
+    document.getElementById('sessionDate').value = session.date;
+  }
+}
+
+document.addEventListener('visibilitychange', () => {
+  if(document.visibilityState === 'visible') refreshForToday();
+});
+
+loadHistory();
+if(!historyReady){
+  showSaveMsg("Não consegui ler o histórico salvo. Nada será gravado por cima dele.");
+}
+closeStaleDrafts();
 const savedTab = localStorage.getItem('training-current-tab');
 switchTab(savedTab === 'B' ? 'B' : 'A');
-loadHistory();
+renderHistory();
+updateStats();
 
 if('serviceWorker' in navigator){
   window.addEventListener('load', () => {
